@@ -241,6 +241,21 @@ function handlePageScanResults(pageData, sender) {
         session.timestamp = new Date().toISOString();
         session.isScanning = true;
 
+        // Recalcular findingsCount de cada archivo basado en los resultados reales
+        if (session.jsFiles) {
+            session.jsFiles = session.jsFiles.map(file => {
+                const fileResults = session.results.filter(r => r.source === file.url);
+                return {
+                    ...file,
+                    findingsCount: fileResults.length,
+                    criticalCount: fileResults.filter(r => r.severity === 'critical').length,
+                    highCount: fileResults.filter(r => r.severity === 'high').length,
+                    mediumCount: fileResults.filter(r => r.severity === 'medium').length,
+                    lowCount: fileResults.filter(r => r.severity === 'low').length
+                };
+            });
+        }
+
         // Save updated session
         chrome.storage.local.set({ lastScan: session }, () => {
             console.log(`[JS-CredentialScanner] Session updated: ${session.totalScripts} scripts, ${session.results.length} findings (domain: ${session.targetDomain})`);
