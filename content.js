@@ -171,6 +171,22 @@ function stopContinuousScanning() {
     notifyPopup();
 }
 
+// Verificar si una URL apunta a un archivo JavaScript (por extensión)
+function isJavaScriptUrl(url) {
+    try {
+        const pathname = new URL(url).pathname.toLowerCase();
+        return pathname.endsWith('.js') || pathname.endsWith('.mjs') || pathname.endsWith('.cjs');
+    } catch {
+        return false;
+    }
+}
+
+// Verificar si el Content-Type de la respuesta es JavaScript
+function isJavaScriptResponse(response) {
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    return contentType.includes('javascript') || contentType.includes('ecmascript');
+}
+
 // Escaneo inicial de la página
 async function performInitialScan() {
     console.log('[JS-CredentialScanner] Realizando escaneo inicial de archivos JS externos...');
@@ -193,6 +209,11 @@ async function performInitialScan() {
             scannedUrls.add(url);
             try {
                 const response = await fetch(url);
+                // Verificar que sea realmente JavaScript (por URL o Content-Type)
+                if (!isJavaScriptUrl(url) && !isJavaScriptResponse(response)) {
+                    console.log(`[JS-CredentialScanner] Ignorando (no es JS): ${url}`);
+                    continue;
+                }
                 const content = await response.text();
                 const findings = await scanContent(content, url, 'external-js');
                 if (findings.length > 0) {
@@ -265,6 +286,11 @@ async function handleNewScript(scriptElement) {
 
     try {
         const response = await fetch(url);
+        // Verificar que sea realmente JavaScript (por URL o Content-Type)
+        if (!isJavaScriptUrl(url) && !isJavaScriptResponse(response)) {
+            console.log(`[JS-CredentialScanner] Ignorando dinámico (no es JS): ${url}`);
+            return;
+        }
         const content = await response.text();
         const findings = await scanContent(content, url, 'dynamic-js');
         if (findings.length > 0) {
