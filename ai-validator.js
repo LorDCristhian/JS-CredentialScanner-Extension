@@ -107,8 +107,8 @@ async function validateWithAI(valor, pattern) {
             AI_CONFIG.stats.placeholders++;
         }
 
-        // C3: Guardar estadísticas con debounce para evitar escrituras excesivas
-        saveAIConfigDebounced();
+        // Guardar estadísticas en storage
+        saveAIConfig().catch(err => console.error('[AI Validator] Error guardando stats:', err));
 
         return response;
 
@@ -116,8 +116,8 @@ async function validateWithAI(valor, pattern) {
         console.error('❌ AI validation error:', error);
         AI_CONFIG.stats.errors++;
 
-        // C3: Guardar estadísticas incluso en error
-        saveAIConfigDebounced();
+        // Guardar estadísticas incluso en error
+        saveAIConfig().catch(err => console.error('[AI Validator] Error guardando stats:', err));
 
         // En caso de error, reportar por defecto (mejor falso positivo)
         return {
@@ -133,51 +133,134 @@ async function validateWithAI(valor, pattern) {
  * Construye el prompt para la IA
  */
 function buildAIPrompt(valor, pattern) {
-    return `Eres un experto en seguridad informática especializado en detectar credenciales reales vs valores de ejemplo/placeholder.
+    return `Eres un experto en seguridad informática especializado en detectar credenciales y secretos expuestos.
 
-CONTEXTO:
+DATOS DEL HALLAZGO:
 - Valor detectado: "${valor}"
 - Tipo de patrón: ${pattern.name}
 - Descripción: ${pattern.description}
 - Severidad: ${pattern.severity}
 
-TU TAREA:
-Determina si este valor es un SECRETO REAL o un PLACEHOLDER/EJEMPLO.
+OBJETIVO:
+Determina si este valor es un SECRETO REAL que representa un riesgo de seguridad o un PLACEHOLDER/EJEMPLO sin valor real.
 
-CONSIDERA:
+═══════════════════════════════════════════════════════════════════
+CRITERIOS DE EVALUACIÓN:
+═══════════════════════════════════════════════════════════════════
 
-1. SECRETOS REALES pueden incluir:
-   - Contraseñas débiles pero reales: "123456", "password", "admin"
-   - API keys reales con baja entropía
-   - Tokens de producción
-   - Credenciales hardcodeadas (incluso simples)
-   - Valores que claramente fueron puestos para uso real
+1. SECRETOS REALES (Clasificar como REAL):
 
-2. PLACEHOLDERS/EJEMPLOS incluyen:
-   - Valores con palabras como: "example", "sample", "demo", "test", "your-*-here"
-   - Patrones de documentación: "INSERT_YOUR_*", "REPLACE_WITH_*", "<password>", "[key]"
-   - Valores claramente de tutorial o documentación
-   - Strings que indican "pon tu valor aquí"
+   A. Credenciales débiles pero funcionales:
+      ✓ Contraseñas comunes: "123456", "password", "admin", "qwerty"
+      ✓ Patrones simples: "abc123", "password1", "admin123"
+      ✓ Defaults conocidos: "root", "toor", "changeme"
 
-3. CASOS ESPECIALES:
-   - "123456" como contraseña → REAL (contraseña débil pero real)
-   - "password123" → REAL (contraseña común pero real)
-   - "example123" → PLACEHOLDER (contiene "example")
-   - "test_password" → PLACEHOLDER (contiene "test")
-   - "admin" → REAL (credencial común pero real)
-   - "your-password-here" → PLACEHOLDER (patrón de placeholder)
+   B. Tokens y API keys con formato válido:
+      ✓ Formato correcto del servicio (AWS: AKIA*, GitHub: ghp_*, etc.)
+      ✓ Longitud apropiada (>= 20 caracteres para tokens)
+      ✓ Alta entropía y caracteres aleatorios
+      ✓ Prefijos de servicios conocidos
 
-IMPORTANTE:
-- Contraseñas débiles (123456, password, admin) son REALES si no tienen indicadores de placeholder
-- Solo marca como PLACEHOLDER si hay evidencia clara de que es un ejemplo/muestra
-- En caso de duda, clasifica como REAL (mejor falso positivo que falso negativo)
+   C. Credenciales hardcodeadas:
+      ✓ Valores en código productivo sin indicadores de ejemplo
+      ✓ Connection strings con passwords reales
+      ✓ Variables con valores asignados directamente
 
-RESPONDE EN FORMATO JSON:
+2. PLACEHOLDERS/EJEMPLOS (Clasificar como PLACEHOLDER):
+
+   A. Palabras clave explícitas (EN/ES):
+      ✗ Inglés: "example", "sample", "demo", "test", "dummy", "fake"
+      ✗ Inglés: "your", "my", "insert", "replace", "enter", "put"
+      ✗ Español: "ejemplo", "prueba", "tu", "mi", "inserta", "reemplaza"
+      
+   B. Patrones de documentación:
+      ✗ "YOUR_*_HERE", "REPLACE_WITH_*", "INSERT_*", "TU_*_AQUI"
+      ✗ "<valor>", "[clave]", "{token}", "***", "xxxx", "****"
+      
+   C. Formatos de template:
+      ✗ Variables sin valor: "\${API_KEY}", "$YOUR_PASSWORD", "{{secret}}"
+      ✗ Notación de plantilla: "<%= key %>", "<<TOKEN>>"
+
+═══════════════════════════════════════════════════════════════════
+REGLAS DE DECISIÓN:
+═══════════════════════════════════════════════════════════════════
+
+PRIORIDAD 1 - Clasificar como PLACEHOLDER si cumple CUALQUIERA:
+→ Contiene palabras clave de placeholder (example, sample, your, test, tu, ejemplo, etc.)
+→ Usa notación de template (<>, [], {{}}, \${})
+→ Es excesivamente descriptivo/instructivo ("your-api-key-from-dashboard")
+→ Tiene guiones con palabras instructivas ("pon-tu-clave-aqui")
+
+PRIORIDAD 2 - Clasificar como REAL si NO tiene indicadores de placeholder Y:
+→ Tiene formato válido para el tipo de patrón detectado
+→ Longitud y complejidad apropiadas
+→ Podría funcionar como credencial (incluso si es débil)
+
+REGLA DE ORO:
+⚠️ En caso de duda, clasificar como REAL (mejor un falso positivo que dejar pasar un secreto real)
+
+═══════════════════════════════════════════════════════════════════
+EJEMPLOS DE CLASIFICACIÓN:
+═══════════════════════════════════════════════════════════════════
+
+✓ REAL:
+  • "123456" → Contraseña débil pero real (sin palabras placeholder)
+  • "admin" → Credencial común pero funcional
+  • "password1" → Contraseña predecible pero real
+  • "Passw0rd!" → Contraseña común con formato válido
+  • "AKIAIOSFODNN7EXAMPLEKEY" → Formato AWS válido (aunque tenga "EXAMPLE")
+  • "sk-proj-abc123xyz789..." → Token con formato válido
+
+✗ PLACEHOLDER:
+  • "your-password-here" → Contiene "your" + "here"
+  • "example_api_key" → Contiene "example"
+  • "INSERT_YOUR_TOKEN" → Patrón instructivo
+  • "<enter-your-key>" → Notación de placeholder
+  • "test_12345" → Contiene "test"
+  • "password_example" → Contiene "example"
+  • "\${DATABASE_PASSWORD}" → Variable sin valor
+  • "tu-contraseña-aqui" → Español, contiene "tu" + "aqui"
+  • "YOUR_SECRET_KEY" → Mayúsculas descriptivas con "YOUR"
+  • "ejemplo123" → Contiene "ejemplo"
+
+═══════════════════════════════════════════════════════════════════
+CASOS ESPECIALES:
+═══════════════════════════════════════════════════════════════════
+
+- Valores con "EXAMPLE" en servicios cloud (AWS, etc.):
+  → Si tiene formato válido completo → REAL (con confianza media)
+  
+- Contraseñas muy cortas (<6 caracteres):
+  → Evaluar presencia de palabras placeholder primero
+  → Si no hay indicadores → REAL
+
+- Números secuenciales puros ("12345678"):
+  → Si longitud >= 8 y no hay otros indicadores → REAL
+  
+- Defaults de frameworks/servicios:
+  → Si son defaults documentados conocidos → PLACEHOLDER
+  → Si son configuraciones custom → REAL
+
+- Mix de idiomas:
+  → Cualquier palabra placeholder en cualquier idioma → PLACEHOLDER
+
+═══════════════════════════════════════════════════════════════════
+FORMATO DE RESPUESTA:
+═══════════════════════════════════════════════════════════════════
+
+Responde ÚNICAMENTE con JSON válido (sin markdown, sin texto adicional):
+
 {
   "classification": "REAL" o "PLACEHOLDER",
   "confidence": 0.0-1.0,
-  "reasoning": "explicación breve de tu decisión"
-}`;
+  "reasoning": "Explicación clara y concisa en máximo 2 líneas"
+}
+
+IMPORTANTE:
+✓ Responde SOLO el JSON, nada más
+✓ Confidence: 0.9-1.0 = muy seguro, 0.7-0.89 = seguro, 0.5-0.69 = duda moderada
+✓ En caso de duda razonable (confidence < 0.7): clasificar como REAL
+✓ Reasoning debe explicar el factor decisivo de la clasificación`;
 }
 
 // ==================== LLAMADAS A APIs ====================
@@ -198,7 +281,9 @@ function getModelForProvider(provider) {
  */
 async function callOpenAI(prompt) {
     const model = getModelForProvider('openai');
-    const endpoint = AI_CONFIG.endpoints.openai;
+    const endpoint = AI_CONFIG.customEndpoint
+        ? `${AI_CONFIG.customEndpoint.replace(/\/+$/, '')}/v1/chat/completions`
+        : AI_CONFIG.endpoints.openai;
 
     // Obtener capacidades del cache o inferir por regex como fallback
     const caps = AI_CONFIG.fetchedModels[model] || (() => {
@@ -258,7 +343,9 @@ async function callOpenAI(prompt) {
  */
 async function callGemini(prompt) {
     const model = getModelForProvider('gemini');
-    const baseEndpoint = 'https://generativelanguage.googleapis.com/v1beta';
+    const baseEndpoint = AI_CONFIG.customEndpoint
+        ? AI_CONFIG.customEndpoint.replace(/\/+$/, '')
+        : 'https://generativelanguage.googleapis.com/v1beta';
     const endpoint = `${baseEndpoint}/models/${model}:generateContent?key=${AI_CONFIG.apiKey}`;
 
     // Usar capacidades cacheadas si existen
@@ -301,7 +388,9 @@ async function callGemini(prompt) {
  */
 async function callClaude(prompt) {
     const model = getModelForProvider('claude');
-    const endpoint = AI_CONFIG.endpoints.claude;
+    const endpoint = AI_CONFIG.customEndpoint
+        ? `${AI_CONFIG.customEndpoint.replace(/\/+$/, '')}/v1/messages`
+        : AI_CONFIG.endpoints.claude;
 
     console.log(`[AI Validator] Claude - Modelo: ${model}, Endpoint: ${endpoint}`);
 
